@@ -1,5 +1,5 @@
 import { after, NextResponse } from 'next/server';
-import { processShopeeUrl, isValidShopeeUrl, isShortLink, generateShortId } from '@/lib/shopee';
+import { buildAffiliateLink, processShopeeUrl, isValidShopeeUrl, isShortLink, generateShortId } from '@/lib/shopee';
 import { getProductInfo } from '@/lib/scraper';
 import { sendMessage, sendChatAction } from '@/lib/zalo';
 import { createSupabaseAdmin, supabaseAdmin } from '@/lib/supabase-admin';
@@ -13,7 +13,7 @@ export const maxDuration = 30;
  */
 function extractUrls(text) {
   const urlRegex = /https?:\/\/[^\s]+/gi;
-  return text.match(urlRegex) || [];
+  return text.replace(/(https?)\\:(?=\/\/)/gi, '$1:').match(urlRegex) || [];
 }
 
 /**
@@ -39,7 +39,7 @@ function isValidEmail(email) {
 /**
  * Format product info into a nice chat message
  */
-function formatReply(product, affiliateLink) {
+function formatReply(product, affiliateLink, isTracked) {
   const lines = ['🛒 Sản phẩm Shopee\n'];
 
   if (product?.name) {
@@ -58,7 +58,7 @@ function formatReply(product, affiliateLink) {
   lines.push(`🔗 Link Affiliate:`);
   lines.push(affiliateLink);
   lines.push('');
-  lines.push('👆 Bấm link trên để mua hàng và nhận hoàn tiền!');
+  lines.push(isTracked ? '👆 Link này đã được gắn theo dõi hoa hồng cho tài khoản của bạn.' : '👆 Bấm link trên để xem sản phẩm trên Shopee.');
 
   return lines.join('\n');
 }
@@ -91,7 +91,64 @@ const NEED_AUTH_MESSAGE = `👋 Chào bạn! Bạn chưa liên kết tài khoả
 - Nếu bạn ĐÃ CÓ tài khoản trên web, hãy nhập chính xác email đó (bot sẽ gửi OTP).
 - Nếu bạn CHƯA CÓ tài khoản, bot sẽ tự động tạo cho bạn một tài khoản mới.`;
 
-const GROUP_HELP_MESSAGE = 'Bạn xem hoa hồng trong mục Hoa hồng trên dashboard. Để tạo link affiliate hoặc liên kết tài khoản, hãy nhắn riêng cho bot nhé.';
+const GROUP_HELP_MESSAGE = 'Bạn có thể @bot kèm link sản phẩm để tạo link affiliate trong nhóm. Bạn xem hoa hồng trong mục Hoa hồng trên dashboard. Để liên kết tài khoản, hãy nhắn riêng cho bot nhé.';
+
+async function convertAndReply({ shopeeUrl, db, userId, sendReply, suggestLinking = false }) {
+  const affiliateId = process.env.SHOPEE_AFFILIATE_ID;
+  if (!affiliateId) {
+    await sendReply('❌ Bot chưa được cấu hình Affiliate ID. Vui lòng liên hệ admin.', 'shopee_unconfigured');
+    return;
+  }
+
+  let result;
+  const subId1 = process.env.SHOPEE_SUB_ID || '';
+  try {
+    result = await processShopeeUrl(shopeeUrl, affiliateId, subId1);
+  } catch (error) {
+    console.warn('[Zalo webhook] Shopee URL processing failed', { errorName: error?.name });
+    await sendReply('Mình chưa tạo được link affiliate. Bạn kiểm tra lại link sản phẩm Shopee rồi thử lại nhé.', 'shopee_conversion_error');
+    return;
+  }
+
+  const product = await getProductInfo(result.productUrl);
+  let affiliateLink = result.affiliateLink;
+  let trackingSaved = false;
+
+  if (userId) {
+    const conversion = {
+      user_id: userId,
+      original_url: result.originalUrl,
+      product_name: product?.name || 'Sản phẩm Shopee',
+      product_image: product?.image || null,
+      product_description: product?.description || null,
+      shop_id: parseInt(result.shopId) || null,
+      item_id: parseInt(result.itemId) || null,
+      source: 'zalo',
+    };
+
+    try {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const shortId = generateShortId();
+        const trackedLink = buildAffiliateLink(result.productUrl, affiliateId, subId1, shortId);
+        const { error } = await db.from('conversions').insert({
+          ...conversion, short_id: shortId, affiliate_url: trackedLink,
+        });
+
+        if (!error) {
+          affiliateLink = trackedLink;
+          trackingSaved = Boolean(subId1);
+          break;
+        }
+        if (error.code !== '23505' || attempt === 4) throw error;
+      }
+    } catch (error) {
+      console.error('[Zalo webhook] Save conversion failed', { code: error?.code, errorName: error?.name });
+    }
+  }
+
+  const reply = formatReply(product, affiliateLink, trackingSaved);
+  await sendReply(suggestLinking ? `${reply}\n\nNhắn riêng cho bot để liên kết và theo dõi hoa hồng ở những link bạn tạo sau đó.` : reply, 'shopee_conversion');
+}
 
 function logPayloadMetadata(context, body, payload, message) {
   const chat = message?.chat;
@@ -162,9 +219,10 @@ export async function POST(request) {
 
     const isUnsupported = event_name === 'message.unsupported.received';
     const isMessage = event_name === 'message.text.received';
+    const isGroupLink = isGroup && event_name === 'message.link.received';
     const userText = typeof message.text === 'string' ? message.text.trim() : '';
 
-    if (message.from?.is_bot || (!isUnsupported && !isMessage)) {
+    if (message.from?.is_bot || (!isUnsupported && !isMessage && !isGroupLink)) {
       console.info('[Zalo webhook] Event ignored', context);
       return NextResponse.json({ message: 'Ignored' });
     }
@@ -212,11 +270,12 @@ export async function POST(request) {
         console.warn('[Zalo webhook] Invalid group ID', context);
         return NextResponse.json({ message: 'Invalid group ID' }, { status: 400 });
       }
-      if (!isMessage || !userText) return NextResponse.json({ message: 'Ignored' });
+      if (!isGroupLink && (!isMessage || !userText)) return NextResponse.json({ message: 'Ignored' });
 
       stage = 'register_group';
+      const db = createSupabaseAdmin();
       const displayName = typeof message.chat.title === 'string' ? message.chat.title.trim().slice(0, 160) : '';
-      const { error } = await createSupabaseAdmin()
+      const { error } = await db
         .from('zalo_groups')
         .upsert({ chat_id: chatId, display_name: displayName || null }, { onConflict: 'chat_id', ignoreDuplicates: true });
       if (error?.code === 'PGRST205') {
@@ -238,7 +297,32 @@ export async function POST(request) {
         return NextResponse.json({ message: 'Success' });
       }
 
-      if (isValidEmail(userText) || /^\d{6,10}$/.test(userText) || findShopeeUrl(extractUrls(userText))) {
+      const linkFromCard = isGroupLink && typeof message.link_url === 'string' ? message.link_url : '';
+      const shopeeUrl = findShopeeUrl(extractUrls(`${linkFromCard} ${userText}`));
+      if (shopeeUrl) {
+        stage = 'find_group_sender';
+        const senderId = typeof message.from?.id === 'string' ? message.from.id : '';
+        const { data: profile, error: profileError } = senderId
+          ? await db.from('profiles').select('id').eq('zalo_id', senderId).maybeSingle()
+          : { data: null, error: null };
+        if (profileError) console.warn('[Zalo webhook] Group sender lookup failed', { ...context, code: profileError.code });
+
+        after(() => convertAndReply({
+          shopeeUrl,
+          db,
+          userId: profile?.id,
+          sendReply: sendTrackedReply,
+          suggestLinking: Boolean(senderId && !profileError && !profile),
+        }));
+        return NextResponse.json({ message: 'Success' });
+      }
+
+      if (isGroupLink) {
+        await sendTrackedReply(NOT_SHOPEE_MESSAGE, 'group_unsupported_link');
+        return NextResponse.json({ message: 'Success' });
+      }
+
+      if (isValidEmail(userText) || /^\d{6,10}$/.test(userText)) {
         await sendTrackedReply(GROUP_HELP_MESSAGE, 'group_help');
         return NextResponse.json({ message: 'Success' });
       }
@@ -399,72 +483,9 @@ export async function POST(request) {
       return NextResponse.json({ message: 'Success' });
     }
 
-    // 5.2 Process the Shopee link
+    stage = 'convert_private_link';
     await sendChatAction(chatId);
-
-    const affiliateId = process.env.SHOPEE_AFFILIATE_ID;
-    if (!affiliateId) {
-      await sendMessage(chatId, '❌ Bot chưa được cấu hình Affiliate ID. Vui lòng liên hệ admin.');
-      return NextResponse.json({ message: 'Success' });
-    }
-
-    const subId1 = process.env.SHOPEE_SUB_ID || '';
-
-    try {
-      // Generate short_id for conversion tracking and sub_id2
-      let shortId = '';
-      for (let attempt = 0; attempt < 5; attempt++) {
-        shortId = generateShortId();
-        const { data: existing } = await supabaseAdmin
-          .from('conversions')
-          .select('id')
-          .eq('short_id', shortId)
-          .single();
-        if (!existing) break;
-      }
-
-      // Process URL -> resolve short link + extract IDs + build affiliate link
-      const result = await processShopeeUrl(shopeeUrl, affiliateId, subId1, shortId);
-
-      // Fetch product info via OG meta tags
-      let product = null;
-      try {
-        product = await getProductInfo(result.productUrl);
-      } catch (err) {
-        console.warn('Failed to fetch product info:', err.message);
-      }
-
-      // Save conversion to database for tracking
-      if (shortId && profile.id) {
-        try {
-          const { error: insertError } = await supabaseAdmin
-            .from('conversions')
-            .insert({
-              short_id: shortId,
-              user_id: profile.id,
-              original_url: result.originalUrl,
-              affiliate_url: result.affiliateLink,
-              product_name: product?.name || 'Sản phẩm Shopee',
-              product_image: product?.image || null,
-              product_description: product?.description || null,
-              shop_id: parseInt(result.shopId) || null,
-              item_id: parseInt(result.itemId) || null,
-              source: 'zalo',
-            });
-
-          if (insertError) console.error('Failed to save Zalo conversion:', insertError.message);
-        } catch (dbErr) {
-          console.error('DB insert error (Zalo):', dbErr.message);
-        }
-      }
-
-      // Format and send reply
-      const reply = formatReply(product, result.affiliateLink);
-      await sendMessage(chatId, reply);
-    } catch (err) {
-      console.error('Process Shopee URL error:', err.message);
-      await sendMessage(chatId, `❌ Lỗi xử lý link: ${err.message}\n\nVui lòng kiểm tra lại link và thử lại.`);
-    }
+    await convertAndReply({ shopeeUrl, db: supabaseAdmin, userId: profile.id, sendReply: sendTrackedReply });
 
     return NextResponse.json({ message: 'Success' });
   } catch (error) {
