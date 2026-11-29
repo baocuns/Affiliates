@@ -42,7 +42,7 @@ export async function sendMessage(chatId, text) {
       data = JSON.parse(responseText);
     } catch {
       console.error('[Zalo] sendMessage non-JSON response:', response.status);
-      return { ok: false, error: `Non-JSON response: ${response.status}` };
+      return { ok: false, error: `Non-JSON response: ${response.status}`, httpStatus: response.status };
     }
 
     if (data?.ok !== true) {
@@ -51,11 +51,12 @@ export async function sendMessage(chatId, text) {
         ok: false,
         error: data?.description,
         errorCode: data?.error_code,
+        httpStatus: response.status,
         rejected: data?.ok === false && response.status < 500,
       };
     }
 
-    return { ok: true, result: data.result };
+    return { ok: true, result: data.result, httpStatus: response.status };
   } catch (err) {
     console.error('[Zalo] sendMessage fetch error:', err.message);
     return { ok: false, error: err.message };

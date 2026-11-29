@@ -6,6 +6,8 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 - Nếu Vercel ghi `[Gemini] HTTP 429`, xem `limits` và `retryAfterMs` trong log rồi đối chiếu với [hạn mức Gemini 4 Hydrogen của project chứa API key](https://aistudio.google.com/rate-limit).
 - Với cơ sở dữ liệu mới, chạy `docs/supabase_migration.sql` ở cấp dự án. Với cơ sở dữ liệu đã khởi tạo, áp dụng [migration bổ sung cột Zalo và thuế hoa hồng](supabase/migrations/20261129000000_add_zalo_and_commission_tax_columns.sql) trong SQL Editor của Supabase.
 - Để dùng **Admin → Gửi tin Zalo**, áp dụng [migration nhóm và lịch sử gửi](supabase/migrations/20261129000001_add_zalo_group_messaging.sql) rồi triển khai ứng dụng. Trong một nhóm đã có bot, `@` chọn tên bot và gửi `kiểm tra nhóm`. Sau đó tải lại trang quản trị để chọn nhóm và gửi tin.
+- Khi log hiện `PGRST205`, kiểm tra `public.zalo_groups` và `public.zalo_group_messages` trong đúng project của `NEXT_PUBLIC_SUPABASE_URL`. Nếu thiếu bảng, áp dụng migration nhóm. Nếu cả hai bảng đã có, làm mới [schema cache của PostgREST](https://supabase.com/kb/troubleshooting/refresh-postgrest-schema).
+- Đặt `ZALO_WEBHOOK_DEBUG=true` ở môi trường server để log thêm cấu trúc payload, timestamp và độ dài nội dung sau khi xác thực webhook. Log thường ghi ID yêu cầu, loại sự kiện, ID tin nhắn, ID nhóm và kết quả gửi. Nội dung tin, email, OTP và token được giữ ngoài log.
 
 ## Getting Started
 

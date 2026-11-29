@@ -93,28 +93,70 @@ const NEED_AUTH_MESSAGE = `👋 Chào bạn! Bạn chưa liên kết tài khoả
 
 const GROUP_HELP_MESSAGE = 'Bạn xem hoa hồng trong mục Hoa hồng trên dashboard. Để tạo link affiliate hoặc liên kết tài khoản, hãy nhắn riêng cho bot nhé.';
 
+function logPayloadMetadata(context, body, payload, message) {
+  const chat = message?.chat;
+  const sender = message?.from;
+  const text = typeof message?.text === 'string' ? message.text : '';
+  const fields = value => value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).slice(0, 30) : [];
+  console.info('[Zalo webhook] Payload metadata', JSON.stringify({
+    ...context,
+    envelope: body === payload ? 'root' : 'result',
+    bodyFields: fields(body),
+    eventFields: fields(payload),
+    messageFields: fields(message),
+    chatFields: fields(chat),
+    senderFields: fields(sender),
+    chatIdType: typeof chat?.id,
+    senderIdType: typeof sender?.id,
+    sentAtMs: typeof message?.date === 'number' ? message.date : null,
+    textLength: text.length,
+    captionLength: typeof message?.caption === 'string' ? message.caption.length : 0,
+    hasLink: typeof message?.link_url === 'string' || /https?:\/\//i.test(text),
+  }));
+}
+
 /**
  * POST /api/zalo-webhook
  */
 export async function POST(request) {
+  const context = { requestId: crypto.randomUUID() };
+  let stage = 'verify_secret';
   try {
     // --- 1. Verify secret token ---
     const secretToken = request.headers.get('x-bot-api-secret-token');
     const expectedSecret = process.env.ZALO_WEBHOOK_SECRET;
 
     if (expectedSecret && secretToken !== expectedSecret) {
-      console.warn('Webhook: Invalid secret token');
+      console.warn('[Zalo webhook] Invalid secret token', context);
       return NextResponse.json({ message: 'Unauthorized' }, { status: 403 });
     }
 
     // --- 2. Parse webhook body ---
-    const body = await request.json();
-    console.log('Zalo webhook body received');
+    stage = 'parse_payload';
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      console.warn('[Zalo webhook] Invalid JSON payload', context);
+      return NextResponse.json({ message: 'Invalid payload' }, { status: 400 });
+    }
 
-    const payload = body.result || body;
+    const payload = body.result && typeof body.result === 'object' ? body.result : body;
     const { event_name, message } = payload;
+    const isGroup = message?.chat?.chat_type === 'GROUP';
+    Object.assign(context, {
+      event: typeof event_name === 'string' ? event_name.slice(0, 100) : null,
+      messageId: typeof message?.message_id === 'string' ? message.message_id.slice(0, 128) : null,
+      messageType: typeof message?.message_type === 'string' ? message.message_type.slice(0, 50) : null,
+      chatType: typeof message?.chat?.chat_type === 'string' ? message.chat.chat_type.slice(0, 50) : null,
+      groupId: expectedSecret && isGroup && isZaloGroupId(message.chat.id) ? message.chat.id : null,
+      senderIsBot: message?.from?.is_bot === true,
+    });
+    console.info('Zalo webhook body received', JSON.stringify(context));
+    if (expectedSecret && process.env.ZALO_WEBHOOK_DEBUG === 'true') {
+      logPayloadMetadata(context, body, payload, message);
+    }
 
-    if (!event_name || !message) {
+    if (!context.event || !message || typeof message !== 'object' || Array.isArray(message)) {
+      console.warn('[Zalo webhook] Missing event or message', context);
       return NextResponse.json({ message: 'Invalid payload' }, { status: 400 });
     }
 
@@ -123,13 +165,26 @@ export async function POST(request) {
     const userText = typeof message.text === 'string' ? message.text.trim() : '';
 
     if (message.from?.is_bot || (!isUnsupported && !isMessage)) {
+      console.info('[Zalo webhook] Event ignored', context);
       return NextResponse.json({ message: 'Ignored' });
     }
 
-    const isGroup = message.chat?.chat_type === 'GROUP';
     const chatId = isGroup ? message.chat.id : message.from?.id || message.chat?.id;
     if (!chatId) {
+      console.warn('[Zalo webhook] Missing chat ID', context);
       return NextResponse.json({ message: 'No chat ID' }, { status: 400 });
+    }
+
+    async function sendTrackedReply(text, source) {
+      const delivery = await sendMessage(chatId, text);
+      console.info('[Zalo] Text reply', {
+        ...context,
+        source,
+        sent: delivery.ok,
+        httpStatus: delivery.httpStatus,
+        errorCode: delivery.errorCode,
+        zaloReplyId: delivery.result?.message_id,
+      });
     }
 
     async function replyToText(accountState, fallback) {
@@ -137,36 +192,54 @@ export async function POST(request) {
       if (expectedSecret && isMessage && userText && hasGeminiKey) {
         after(async () => {
           const reply = await getGeminiReply(userText, accountState);
-          const { ok } = await sendMessage(chatId, reply || fallback);
-          console.info('[Zalo] Text reply', { source: reply ? 'gemini' : 'fallback', sent: ok });
+          await sendTrackedReply(reply || fallback, reply ? 'gemini' : 'fallback');
         });
       } else {
         if (isMessage && userText) {
-          console.warn('[Zalo] Gemini disabled', { hasGeminiKey, hasWebhookSecret: Boolean(expectedSecret) });
+          console.warn('[Zalo] Gemini disabled', { ...context, hasGeminiKey, hasWebhookSecret: Boolean(expectedSecret) });
         }
-        await sendMessage(chatId, fallback);
+        await sendTrackedReply(fallback, 'fallback');
       }
       return NextResponse.json({ message: 'Success' });
     }
 
     if (isGroup) {
-      if (!expectedSecret) return NextResponse.json({ message: 'Unauthorized' }, { status: 403 });
-      if (!isZaloGroupId(chatId)) return NextResponse.json({ message: 'Invalid group ID' }, { status: 400 });
+      if (!expectedSecret) {
+        console.warn('[Zalo webhook] Group webhook requires ZALO_WEBHOOK_SECRET', context);
+        return NextResponse.json({ message: 'Unauthorized' }, { status: 403 });
+      }
+      if (!context.groupId) {
+        console.warn('[Zalo webhook] Invalid group ID', context);
+        return NextResponse.json({ message: 'Invalid group ID' }, { status: 400 });
+      }
       if (!isMessage || !userText) return NextResponse.json({ message: 'Ignored' });
 
+      stage = 'register_group';
       const displayName = typeof message.chat.title === 'string' ? message.chat.title.trim().slice(0, 160) : '';
       const { error } = await createSupabaseAdmin()
         .from('zalo_groups')
         .upsert({ chat_id: chatId, display_name: displayName || null }, { onConflict: 'chat_id', ignoreDuplicates: true });
+      if (error?.code === 'PGRST205') {
+        console.error('[Zalo webhook] Group table unavailable', {
+          ...context,
+          stage,
+          code: error.code,
+          table: 'public.zalo_groups',
+          migration: '20261129000001_add_zalo_group_messaging.sql',
+        });
+        return NextResponse.json({ message: 'Group storage unavailable' }, { status: 503 });
+      }
       if (error) throw error;
+      console.info('[Zalo webhook] Group available', context);
+      stage = 'reply_to_group';
 
       if (/kiểm tra nhóm$/iu.test(userText)) {
-        await sendMessage(chatId, 'Bot đã nhận được tin nhắn trong nhóm. Admin có thể chọn nhóm này trong mục Gửi tin Zalo.');
+        await sendTrackedReply('Bot đã nhận được tin nhắn trong nhóm. Admin có thể chọn nhóm này trong mục Gửi tin Zalo.', 'group_check');
         return NextResponse.json({ message: 'Success' });
       }
 
       if (isValidEmail(userText) || /^\d{6,10}$/.test(userText) || findShopeeUrl(extractUrls(userText))) {
-        await sendMessage(chatId, GROUP_HELP_MESSAGE);
+        await sendTrackedReply(GROUP_HELP_MESSAGE, 'group_help');
         return NextResponse.json({ message: 'Success' });
       }
 
@@ -174,6 +247,7 @@ export async function POST(request) {
     }
 
     // --- 3. Auth checking ---
+    stage = 'find_private_profile';
     // Look for existing user with this Zalo ID
     const { data: profiles, error: profileError } = await supabaseAdmin
       .from('profiles')
@@ -194,6 +268,7 @@ export async function POST(request) {
       pendingProfile = pending?.[0];
     }
 
+    stage = 'private_message';
     // --- 4. Unauthenticated Flow ---
     if (!profile) {
 
@@ -393,7 +468,7 @@ export async function POST(request) {
 
     return NextResponse.json({ message: 'Success' });
   } catch (error) {
-    console.error('Webhook error:', error);
+    console.error('[Zalo webhook] Processing failed', { ...context, stage, code: error?.code, errorName: error?.name });
     return NextResponse.json({ message: 'Internal error' }, { status: 500 });
   }
 }
