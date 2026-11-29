@@ -3,7 +3,9 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 ## Bot Zalo và Supabase
 
 - Đặt `GEMINI_API_KEY` trong `.env.local` và trong biến môi trường server khi triển khai. Đặt `ZALO_WEBHOOK_SECRET` trùng với secret đã cấu hình cho webhook Zalo để bật trợ lý Gemini 4 Hydrogen. Bot dùng hướng dẫn soạn sẵn nếu thiếu cấu hình hoặc Gemini tạm thời không phản hồi.
+- Nếu Vercel ghi `[Gemini] HTTP 429`, xem `limits` và `retryAfterMs` trong log rồi đối chiếu với [hạn mức Gemini 4 Hydrogen của project chứa API key](https://aistudio.google.com/rate-limit).
 - Với cơ sở dữ liệu mới, chạy `docs/supabase_migration.sql` ở cấp dự án. Với cơ sở dữ liệu đã khởi tạo, áp dụng [migration bổ sung cột Zalo và thuế hoa hồng](supabase/migrations/20261129000000_add_zalo_and_commission_tax_columns.sql) trong SQL Editor của Supabase.
+- Để dùng **Admin → Gửi tin Zalo**, áp dụng [migration nhóm và lịch sử gửi](supabase/migrations/20261129000001_add_zalo_group_messaging.sql) rồi triển khai ứng dụng. Trong một nhóm đã có bot, `@` chọn tên bot và gửi `kiểm tra nhóm`. Sau đó tải lại trang quản trị để chọn nhóm và gửi tin.
 
 ## Getting Started
 

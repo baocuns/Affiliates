@@ -45,9 +45,14 @@ export async function sendMessage(chatId, text) {
       return { ok: false, error: `Non-JSON response: ${response.status}` };
     }
 
-    if (!data.ok) {
-      console.warn('[Zalo] sendMessage API error:', response.status, data.error_code);
-      return { ok: false, error: data.description, errorCode: data.error_code };
+    if (data?.ok !== true) {
+      console.warn('[Zalo] sendMessage API error:', response.status, data?.error_code);
+      return {
+        ok: false,
+        error: data?.description,
+        errorCode: data?.error_code,
+        rejected: data?.ok === false && response.status < 500,
+      };
     }
 
     return { ok: true, result: data.result };

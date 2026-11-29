@@ -2,8 +2,9 @@ import { after, NextResponse } from 'next/server';
 import { processShopeeUrl, isValidShopeeUrl, isShortLink, generateShortId } from '@/lib/shopee';
 import { getProductInfo } from '@/lib/scraper';
 import { sendMessage, sendChatAction } from '@/lib/zalo';
-import { supabaseAdmin } from '@/lib/supabase-admin';
+import { createSupabaseAdmin, supabaseAdmin } from '@/lib/supabase-admin';
 import { getGeminiReply } from '@/lib/gemini';
+import { isZaloGroupId } from '@/lib/zalo-group';
 
 export const maxDuration = 30;
 
@@ -90,6 +91,8 @@ const NEED_AUTH_MESSAGE = `👋 Chào bạn! Bạn chưa liên kết tài khoả
 - Nếu bạn ĐÃ CÓ tài khoản trên web, hãy nhập chính xác email đó (bot sẽ gửi OTP).
 - Nếu bạn CHƯA CÓ tài khoản, bot sẽ tự động tạo cho bạn một tài khoản mới.`;
 
+const GROUP_HELP_MESSAGE = 'Bạn xem hoa hồng trong mục Hoa hồng trên dashboard. Để tạo link affiliate hoặc liên kết tài khoản, hãy nhắn riêng cho bot nhé.';
+
 /**
  * POST /api/zalo-webhook
  */
@@ -115,18 +118,18 @@ export async function POST(request) {
       return NextResponse.json({ message: 'Invalid payload' }, { status: 400 });
     }
 
-    const chatId = message.from?.id || message.chat?.id;
-    if (!chatId) {
-      return NextResponse.json({ message: 'No chat ID' }, { status: 400 });
-    }
-
     const isUnsupported = event_name === 'message.unsupported.received';
     const isMessage = event_name === 'message.text.received';
     const userText = typeof message.text === 'string' ? message.text.trim() : '';
 
-    // Ignore other types
-    if (!isUnsupported && !isMessage) {
+    if (message.from?.is_bot || (!isUnsupported && !isMessage)) {
       return NextResponse.json({ message: 'Ignored' });
+    }
+
+    const isGroup = message.chat?.chat_type === 'GROUP';
+    const chatId = isGroup ? message.chat.id : message.from?.id || message.chat?.id;
+    if (!chatId) {
+      return NextResponse.json({ message: 'No chat ID' }, { status: 400 });
     }
 
     async function replyToText(accountState, fallback) {
@@ -144,6 +147,30 @@ export async function POST(request) {
         await sendMessage(chatId, fallback);
       }
       return NextResponse.json({ message: 'Success' });
+    }
+
+    if (isGroup) {
+      if (!expectedSecret) return NextResponse.json({ message: 'Unauthorized' }, { status: 403 });
+      if (!isZaloGroupId(chatId)) return NextResponse.json({ message: 'Invalid group ID' }, { status: 400 });
+      if (!isMessage || !userText) return NextResponse.json({ message: 'Ignored' });
+
+      const displayName = typeof message.chat.title === 'string' ? message.chat.title.trim().slice(0, 160) : '';
+      const { error } = await createSupabaseAdmin()
+        .from('zalo_groups')
+        .upsert({ chat_id: chatId, display_name: displayName || null }, { onConflict: 'chat_id', ignoreDuplicates: true });
+      if (error) throw error;
+
+      if (/kiểm tra nhóm$/iu.test(userText)) {
+        await sendMessage(chatId, 'Bot đã nhận được tin nhắn trong nhóm. Admin có thể chọn nhóm này trong mục Gửi tin Zalo.');
+        return NextResponse.json({ message: 'Success' });
+      }
+
+      if (isValidEmail(userText) || /^\d{6,10}$/.test(userText) || findShopeeUrl(extractUrls(userText))) {
+        await sendMessage(chatId, GROUP_HELP_MESSAGE);
+        return NextResponse.json({ message: 'Success' });
+      }
+
+      return await replyToText('group', GROUP_HELP_MESSAGE);
     }
 
     // --- 3. Auth checking ---
