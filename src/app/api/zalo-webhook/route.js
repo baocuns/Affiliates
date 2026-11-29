@@ -6,7 +6,7 @@ import { createSupabaseAdmin, supabaseAdmin } from '@/lib/supabase-admin';
 import { getGeminiReply } from '@/lib/gemini';
 import { isZaloGroupId } from '@/lib/zalo-group';
 
-export const maxDuration = 30;
+export const maxDuration = 45;
 
 /**
  * Extract URLs from a text message
@@ -249,7 +249,7 @@ export async function POST(request) {
       const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
       if (expectedSecret && isMessage && userText && hasGeminiKey) {
         after(async () => {
-          const reply = await getGeminiReply(userText, accountState);
+          const reply = await getGeminiReply(userText, accountState, context.requestId);
           await sendTrackedReply(reply || fallback, reply ? 'gemini' : 'fallback');
         });
       } else {

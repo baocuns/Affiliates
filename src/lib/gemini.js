@@ -3,7 +3,8 @@ import { setTimeout } from 'node:timers/promises';
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
 const MAX_REPLY_LENGTH = 1200;
-const REQUEST_TIMEOUT_MS = 15000;
+const TOTAL_TIMEOUT_MS = 32000;
+const FIRST_ATTEMPT_TIMEOUT_MS = 16000;
 const MIN_RETRY_REQUEST_MS = 5000;
 
 const SYSTEM_INSTRUCTION = `Bạn là trợ lý Zalo của hệ thống Shopee Affiliate.
@@ -54,7 +55,30 @@ async function readRateLimit(response) {
   };
 }
 
-export async function getGeminiReply(text, accountState) {
+async function requestGemini(request, timeoutMs, trace) {
+  const start = performance.now();
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    const response = await fetch(GEMINI_ENDPOINT, { ...request, signal });
+    const data = response.ok ? await response.json() : null;
+    const rateLimit = response.status === 429 ? await readRateLimit(response) : null;
+    if (!response.ok && !rateLimit) await response.body?.cancel().catch(() => {});
+
+    const timing = { ...trace, timeoutMs, durationMs: Math.round(performance.now() - start) };
+    if (response.ok) console.info('[Gemini] HTTP', response.status, timing);
+    else if (rateLimit) console.warn('[Gemini] HTTP 429', { ...timing, ...rateLimit });
+    else console.warn('[Gemini] HTTP', response.status, timing);
+
+    return { ok: response.ok, status: response.status, data, rateLimit };
+  } catch (error) {
+    console.warn('[Gemini] Request failed:', error?.name, {
+      ...trace, timeoutMs, durationMs: Math.round(performance.now() - start), causeCode: error?.cause?.code,
+    });
+    return { ok: false, timedOut: signal.aborted || error?.name === 'TimeoutError' };
+  }
+}
+
+export async function getGeminiReply(text, accountState, requestId) {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || !text) return null;
 
@@ -67,8 +91,9 @@ export async function getGeminiReply(text, accountState) {
 
   if (!/\p{L}/u.test(question.replace(/\[[^\]]+\]/g, ''))) return null;
 
+  const trace = { model: GEMINI_MODEL, requestId };
   try {
-    const deadline = performance.now() + REQUEST_TIMEOUT_MS;
+    const deadline = performance.now() + TOTAL_TIMEOUT_MS;
     const request = {
       method: 'POST',
       headers: {
@@ -83,39 +108,33 @@ export async function getGeminiReply(text, accountState) {
         }],
         generationConfig: { thinkingConfig: { thinkingLevel: 'LOW' } },
       }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     };
 
-    let response = await fetch(GEMINI_ENDPOINT, request);
-    let rateLimit = response.status === 429 ? await readRateLimit(response) : null;
+    let attempt = await requestGemini(request, FIRST_ATTEMPT_TIMEOUT_MS, { ...trace, attempt: 1 });
+    const { rateLimit } = attempt;
+    const backoffMs = 1000 + Math.floor(Math.random() * 250);
     let retryDelayMs = null;
     if (rateLimit && !rateLimit.quotaBlocked && rateLimit.retryAfterMs !== null) {
-      retryDelayMs = Math.max(750, rateLimit.retryAfterMs);
-    } else if ([502, 503, 504].includes(response.status)) {
-      retryDelayMs = 750;
+      retryDelayMs = Math.max(backoffMs, rateLimit.retryAfterMs);
+    } else if (attempt.timedOut || [502, 503, 504].includes(attempt.status)) {
+      retryDelayMs = backoffMs;
     }
 
     if (retryDelayMs !== null && deadline - performance.now() >= retryDelayMs + MIN_RETRY_REQUEST_MS) {
-      console.warn('[Gemini] Retrying after HTTP', response.status);
-      if (!rateLimit) await response.body?.cancel();
-      await setTimeout(retryDelayMs, undefined, { signal: request.signal });
-      response = await fetch(GEMINI_ENDPOINT, request);
-      rateLimit = response.status === 429 ? await readRateLimit(response) : null;
-    }
-
-    if (!response.ok) {
-      if (rateLimit) {
-        console.warn('[Gemini] HTTP 429', rateLimit);
-      } else {
-        console.warn('[Gemini] HTTP', response.status);
+      if (attempt.timedOut) console.warn('[Gemini] Retrying after timeout', { ...trace, retryDelayMs });
+      else console.warn('[Gemini] Retrying after HTTP', attempt.status, { ...trace, retryDelayMs });
+      await setTimeout(retryDelayMs);
+      const remainingMs = Math.floor(deadline - performance.now());
+      if (remainingMs >= MIN_RETRY_REQUEST_MS) {
+        attempt = await requestGemini(request, remainingMs, { ...trace, attempt: 2 });
       }
-      return null;
     }
 
-    const { candidates } = await response.json();
-    const candidate = candidates?.[0];
+    if (!attempt.ok) return null;
+
+    const candidate = attempt.data?.candidates?.[0];
     if (candidate?.finishReason !== 'STOP' || !Array.isArray(candidate.content?.parts)) {
-      console.warn('[Gemini] No complete reply:', candidate?.finishReason || 'no candidate');
+      console.warn('[Gemini] No complete reply:', candidate?.finishReason || 'no candidate', trace);
       return null;
     }
 
@@ -126,13 +145,13 @@ export async function getGeminiReply(text, accountState) {
       .trim();
 
     if (reply.length > MAX_REPLY_LENGTH || /https?:\/\/|www\.|\b[\w-]+\.[a-z]{2,}(?=\b|\/)/i.test(reply)) {
-      console.warn('[Gemini] Reply excluded by length or link check');
+      console.warn('[Gemini] Reply excluded by length or link check', trace);
       return null;
     }
 
     return reply || null;
   } catch (error) {
-    console.warn('[Gemini] Request failed:', error.name);
+    console.warn('[Gemini] Processing failed:', error?.name, trace);
     return null;
   }
 }
