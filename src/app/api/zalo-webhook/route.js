@@ -130,12 +130,17 @@ export async function POST(request) {
     }
 
     async function replyToText(accountState, fallback) {
-      if (expectedSecret && isMessage && userText && process.env.GEMINI_API_KEY?.trim()) {
+      const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+      if (expectedSecret && isMessage && userText && hasGeminiKey) {
         after(async () => {
           const reply = await getGeminiReply(userText, accountState);
-          await sendMessage(chatId, reply || fallback);
+          const { ok } = await sendMessage(chatId, reply || fallback);
+          console.info('[Zalo] Text reply', { source: reply ? 'gemini' : 'fallback', sent: ok });
         });
       } else {
+        if (isMessage && userText) {
+          console.warn('[Zalo] Gemini disabled', { hasGeminiKey, hasWebhookSecret: Boolean(expectedSecret) });
+        }
         await sendMessage(chatId, fallback);
       }
       return NextResponse.json({ message: 'Success' });

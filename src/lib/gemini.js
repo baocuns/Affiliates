@@ -1,3 +1,5 @@
+import { setTimeout } from 'node:timers/promises';
+
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
 const MAX_REPLY_LENGTH = 1200;
@@ -32,7 +34,7 @@ export async function getGeminiReply(text, accountState) {
   if (!/\p{L}/u.test(question.replace(/\[[^\]]+\]/g, ''))) return null;
 
   try {
-    const response = await fetch(GEMINI_ENDPOINT, {
+    const request = {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -47,7 +49,15 @@ export async function getGeminiReply(text, accountState) {
         generationConfig: { maxOutputTokens: 512, thinkingConfig: { thinkingLevel: 'LOW' } },
       }),
       signal: AbortSignal.timeout(15000),
-    });
+    };
+
+    let response = await fetch(GEMINI_ENDPOINT, request);
+    if ([502, 503, 504].includes(response.status)) {
+      console.warn('[Gemini] Retrying after HTTP', response.status);
+      await response.body?.cancel();
+      await setTimeout(750, undefined, { signal: request.signal });
+      response = await fetch(GEMINI_ENDPOINT, request);
+    }
 
     if (!response.ok) {
       console.warn('[Gemini] HTTP', response.status);
@@ -56,7 +66,10 @@ export async function getGeminiReply(text, accountState) {
 
     const { candidates } = await response.json();
     const candidate = candidates?.[0];
-    if (candidate?.finishReason !== 'STOP' || !Array.isArray(candidate.content?.parts)) return null;
+    if (candidate?.finishReason !== 'STOP' || !Array.isArray(candidate.content?.parts)) {
+      console.warn('[Gemini] No complete reply:', candidate?.finishReason || 'no candidate');
+      return null;
+    }
 
     const reply = candidate.content.parts
       .filter(part => !part.thought && typeof part.text === 'string')
@@ -65,6 +78,7 @@ export async function getGeminiReply(text, accountState) {
       .trim();
 
     if (reply.length > MAX_REPLY_LENGTH || /https?:\/\/|www\.|\b[\w-]+\.[a-z]{2,}(?=\b|\/)/i.test(reply)) {
+      console.warn('[Gemini] Reply excluded by length or link check');
       return null;
     }
 
