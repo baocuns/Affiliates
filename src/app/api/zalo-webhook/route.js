@@ -1,8 +1,11 @@
-import { NextResponse } from 'next/server';
+import { after, NextResponse } from 'next/server';
 import { processShopeeUrl, isValidShopeeUrl, isShortLink, generateShortId } from '@/lib/shopee';
 import { getProductInfo } from '@/lib/scraper';
 import { sendMessage, sendChatAction } from '@/lib/zalo';
 import { supabaseAdmin } from '@/lib/supabase-admin';
+import { getGeminiReply } from '@/lib/gemini';
+
+export const maxDuration = 30;
 
 /**
  * Extract URLs from a text message
@@ -119,29 +122,43 @@ export async function POST(request) {
 
     const isUnsupported = event_name === 'message.unsupported.received';
     const isMessage = event_name === 'message.text.received';
-    const userText = message?.text?.trim() || '';
+    const userText = typeof message.text === 'string' ? message.text.trim() : '';
 
     // Ignore other types
     if (!isUnsupported && !isMessage) {
       return NextResponse.json({ message: 'Ignored' });
     }
 
+    async function replyToText(accountState, fallback) {
+      if (expectedSecret && isMessage && userText && process.env.GEMINI_API_KEY?.trim()) {
+        after(async () => {
+          const reply = await getGeminiReply(userText, accountState);
+          await sendMessage(chatId, reply || fallback);
+        });
+      } else {
+        await sendMessage(chatId, fallback);
+      }
+      return NextResponse.json({ message: 'Success' });
+    }
+
     // --- 3. Auth checking ---
     // Look for existing user with this Zalo ID
-    const { data: profiles } = await supabaseAdmin
+    const { data: profiles, error: profileError } = await supabaseAdmin
       .from('profiles')
-      .select('id, zalo_id, email, role')
+      .select('id')
       .eq('zalo_id', chatId);
 
-    let profile = profiles?.[0];
+    if (profileError) throw profileError;
+    const profile = profiles?.[0];
 
     // Look if they are in pending OTP state
     let pendingProfile = null;
     if (!profile) {
-      const { data: pending } = await supabaseAdmin
+      const { data: pending, error: pendingError } = await supabaseAdmin
         .from('profiles')
-        .select('id, zalo_id, email')
+        .select('id, email')
         .eq('zalo_id', `pending:${chatId}`);
+      if (pendingError) throw pendingError;
       pendingProfile = pending?.[0];
     }
 
@@ -192,9 +209,7 @@ export async function POST(request) {
             await sendMessage(chatId, `✅ Xác minh thành công!\nBạn đã liên kết Zalo ID với tài khoản **${pendingProfile.email}**.\n\n🎉 Bây giờ bạn đã có thể gửi link Shopee để tạo link Affiliate!`);
             return NextResponse.json({ message: 'Success' });
           } else {
-            // Text that's not an email and not a pure OTP → remind
-            await sendMessage(chatId, `Vui lòng nhập mã OTP đã gửi về email **${pendingProfile.email}**.\n\n(Hoặc nhập một địa chỉ email khác nếu bạn muốn thử lại).`);
-            return NextResponse.json({ message: 'Success' });
+            return await replyToText('pending', 'Vui lòng nhập mã OTP đã gửi về email của bạn, hoặc gửi một địa chỉ email khác để thử lại.');
           }
         }
       }
@@ -249,18 +264,10 @@ export async function POST(request) {
         }
       }
 
-      // Catch-all for unauthenticated users
-      await sendMessage(chatId, NEED_AUTH_MESSAGE);
-      return NextResponse.json({ message: 'Success' });
+      return await replyToText('unlinked', NEED_AUTH_MESSAGE);
     }
 
     // --- 5. Authenticated flow: User has a valid linked profile ---
-    // Bug #5 fix: Guard check — profile should always be defined here,
-    // but protect against future code changes that might skip the return above.
-    if (!profile) {
-      return NextResponse.json({ message: 'Success' });
-    }
-
     if (isUnsupported) {
       await sendMessage(chatId, UNSUPPORTED_MESSAGE_AUTHED);
       return NextResponse.json({ message: 'Success' });
@@ -276,9 +283,7 @@ export async function POST(request) {
     }
 
     if (urls.length === 0) {
-      // Sent regular text after auth
-      await sendMessage(chatId, HELP_MESSAGE);
-      return NextResponse.json({ message: 'Success' });
+      return await replyToText('linked', HELP_MESSAGE);
     }
 
     const shopeeUrl = findShopeeUrl(urls);

@@ -1,5 +1,10 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://github.com/vercel/next.js/tree/canary/packages/create-next-app).
 
+## Bot Zalo và Supabase
+
+- Đặt `GEMINI_API_KEY` trong `.env.local` và trong biến môi trường server khi triển khai. Đặt `ZALO_WEBHOOK_SECRET` trùng với secret đã cấu hình cho webhook Zalo để bật trợ lý Gemini 4 Hydrogen. Bot dùng hướng dẫn soạn sẵn nếu thiếu cấu hình hoặc Gemini tạm thời không phản hồi.
+- Với cơ sở dữ liệu mới, chạy `docs/supabase_migration.sql` ở cấp dự án. Với cơ sở dữ liệu đã khởi tạo, áp dụng [migration bổ sung cột Zalo và thuế hoa hồng](supabase/migrations/20261129000000_add_zalo_and_commission_tax_columns.sql) trong SQL Editor của Supabase.
+
 ## Getting Started
 
 First, run the development server:

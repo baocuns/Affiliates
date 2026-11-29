@@ -27,28 +27,26 @@ export async function sendMessage(chatId, text) {
   const token = getBotToken();
   const url = `${ZALO_BOT_API}/bot${token}/sendMessage`;
 
-  console.log('[Zalo] sendMessage →', { chatId, textLength: text.length });
-
   try {
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, text }),
+      signal: AbortSignal.timeout(5000),
     });
 
     const responseText = await response.text();
-    console.log('[Zalo] sendMessage response:', response.status, responseText);
 
     let data;
     try {
       data = JSON.parse(responseText);
     } catch {
-      console.error('[Zalo] sendMessage non-JSON response:', response.status, responseText);
+      console.error('[Zalo] sendMessage non-JSON response:', response.status);
       return { ok: false, error: `Non-JSON response: ${response.status}` };
     }
 
     if (!data.ok) {
-      console.warn('[Zalo] sendMessage API error:', data.description || data.error_code);
+      console.warn('[Zalo] sendMessage API error:', response.status, data.error_code);
       return { ok: false, error: data.description, errorCode: data.error_code };
     }
 
